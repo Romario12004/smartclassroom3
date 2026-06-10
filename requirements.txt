@@ -1,0 +1,15 @@
+django>=4.2,<5.0
+djangorestframework
+django-cors-headers
+djangorestframework-simplejwt
+django-filter
+drf-yasg
+requests
+pymysql
+mysqlclient
+opencv-python
+numpy
+pillow
+mediapipe
+gunicorn
+whitenoise

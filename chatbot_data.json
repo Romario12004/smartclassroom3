@@ -1,0 +1,42 @@
+[
+    {
+        "question": "what is smart classroom?",
+        "answer": "Smart Classroom is a platform that uses AI and face recognition for student attendance and learning management."
+    },
+    {
+        "question": "how to enroll?",
+        "answer": "You can enroll by clicking the sign-up button and following the face verification process."
+    },
+    {
+        "question": "hello",
+        "answer": "Hello! How can I help you today?"
+    },
+    {
+        "question": "what is the attendance policy?",
+        "answer": "Attendance is recorded automatically using facial recognition when you enter the classroom."
+    },
+    {
+        "question": "how can I check my grades?",
+        "answer": "You can check your grades on the student dashboard under the 'Performance' or 'Grades' section."
+    },
+    {
+        "question": "where can I find lecture materials?",
+        "answer": "Lecture materials and slides are available in the 'Lectures' section of your enrolled subjects."
+    },
+    {
+        "question": "what should I do if my face is not recognized?",
+        "answer": "If your face is not recognized, please contact the administrator or update your profile picture in the settings."
+    },
+    {
+        "question": "can I ask questions to the instructor?",
+        "answer": "Yes, you can submit questions to the instructor through the 'Student Questions' section during or after the lecture."
+    },
+    {
+        "question": "how are quizzes conducted?",
+        "answer": "Quizzes are conducted online through the platform. You will be notified when a new quiz is available for your subjects."
+    },
+    {
+        "question": "is there a mobile app?",
+        "answer": "Currently, we have a responsive web application that works well on mobile browsers, and a Flutter-based client."
+    }
+]

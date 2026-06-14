@@ -23,8 +23,11 @@ urlpatterns = [
     path('api/', include('accounts.api_urls')),
     path('api/chatbot/', include('chatbot.urls')),
     
-    # New Web-Specific APIs
+    # Web-Specific APIs
     path('api/web/', include('web_apis.urls')),
+
+    # AI Monitoring (camera face-recognition + YOLO behavior)
+    path('api/ai/', include('ai_monitoring.urls')),
     
     # Web views (if any)
     path('', include('accounts.urls')),

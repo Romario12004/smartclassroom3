@@ -5,7 +5,7 @@ from rest_framework.views import APIView
 from rest_framework.permissions import IsAuthenticated
 from django.contrib.auth import get_user_model
 from django.shortcuts import get_object_or_404
-from .models import Subject, Enrollment, Material, VerificationSession, Attendance, ChatMessage, StudentPerformance, QuizScore, Notification
+from .models import Subject, Enrollment, Material, VerificationSession, Attendance, ChatMessage, StudentPerformance, QuizScore, Notification, QuizQuestion, QuizLock
 from rest_framework_simplejwt.tokens import RefreshToken
 from rest_framework_simplejwt.views import TokenObtainPairView
 from .serializers import (
@@ -226,12 +226,21 @@ class RegisterAPIView(APIView):
         password = request.data.get('password')
         is_teacher = request.data.get('is_teacher', False)
 
-        if not email or not password or not username:
-            return Response({'error': 'Please provide all details'}, status=status.HTTP_400_BAD_REQUEST)
+        if not email or not password:
+            return Response({'error': 'Email and password are required'}, status=status.HTTP_400_BAD_REQUEST)
 
         # Sanitize input (XSS prevention — SQL injection is handled by Django ORM parameterized queries)
         email = strip_tags(str(email)).strip()
-        username = strip_tags(str(username)).strip()
+        # Auto-derive username from email prefix if not provided
+        if not username:
+            base = email.split('@')[0]
+            username = base
+            suffix = 1
+            while User.objects.filter(username=username).exists():
+                username = f"{base}{suffix}"
+                suffix += 1
+        else:
+            username = strip_tags(str(username)).strip()
 
         if User.objects.filter(email=email).exists():
             return Response({'error': 'User with this email already exists'}, status=status.HTTP_400_BAD_REQUEST)
@@ -629,3 +638,283 @@ class NotificationViewSet(viewsets.ModelViewSet):
         notification.is_read = True
         notification.save()
         return Response({'status': 'marked as read'})
+
+
+# ─────────────────────────────────────────────
+# Chatbot History (separate URL expected by mobile)
+# ─────────────────────────────────────────────
+
+class ChatbotHistoryView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        messages = ChatMessage.objects.filter(
+            user=request.user
+        ).order_by('-created_at')[:100]
+        serializer = ChatbotSerializer(list(reversed(messages)), many=True)
+        return Response(serializer.data)
+
+
+# ─────────────────────────────────────────────
+# Quiz Views
+# ─────────────────────────────────────────────
+
+class QuizView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        subject_id = request.query_params.get('subject_id')
+        lecture_number = request.query_params.get('lecture_number')
+
+        qs = QuizQuestion.objects.all()
+        if subject_id:
+            qs = qs.filter(subject_id=subject_id)
+        if lecture_number:
+            qs = qs.filter(lecture_number=lecture_number)
+
+        questions = [
+            {
+                'id': q.id,
+                'question': q.question_text,
+                'options': {'A': q.option_a, 'B': q.option_b, 'C': q.option_c, 'D': q.option_d},
+                'correct_answer': q.correct_answer,
+            }
+            for q in qs
+        ]
+        return Response({'questions': questions})
+
+
+class QuizSubmitView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request):
+        subject_id = request.data.get('subject_id')
+        lecture_number = request.data.get('lecture_number', 1)
+        score = request.data.get('score', 0)
+
+        try:
+            subject = Subject.objects.get(id=subject_id) if subject_id else None
+            quiz_score, created = QuizScore.objects.update_or_create(
+                student=request.user,
+                subject=subject,
+                lecture_number=lecture_number,
+                defaults={'score': score}
+            )
+
+            # Sync score into StudentPerformance.answer_accuracy_percentage
+            try:
+                performance, _ = StudentPerformance.objects.get_or_create(user=request.user)
+                all_scores = QuizScore.objects.filter(student=request.user)
+                if all_scores.exists():
+                    from django.db.models import Avg
+                    avg = all_scores.aggregate(Avg('score'))['score__avg']
+                    performance.answer_accuracy_percentage = round(avg, 2)
+                    performance.save()
+            except Exception as e:
+                logger.warning(f"Could not update performance for user {request.user.id}: {e}")
+
+            # Send quiz result notification
+            try:
+                Notification.objects.create(
+                    user=request.user,
+                    title='Quiz Result',
+                    message=f'You scored {score}% on the Lecture {lecture_number} quiz.',
+                    type='quizResult',
+                    lecture_number=lecture_number,
+                    subject_name=subject.name if subject else '',
+                )
+            except Exception as e:
+                logger.warning(f"Could not create quiz notification for user {request.user.id}: {e}")
+
+            return Response(
+                {'status': 'success', 'score': score, 'lecture_number': lecture_number},
+                status=status.HTTP_201_CREATED if created else status.HTTP_200_OK
+            )
+        except Exception as e:
+            logger.error(f"Error submitting quiz for user {request.user.id}: {e}", exc_info=True)
+            return Response({'error': 'Could not submit quiz.'}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+
+class QuizScoresView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        scores = QuizScore.objects.filter(student=request.user).select_related('subject')
+        result = [
+            {
+                'id': s.id,
+                'subject': s.subject.name if s.subject else None,
+                'subject_id': s.subject.id if s.subject else None,
+                'lecture_number': s.lecture_number,
+                'score': s.score,
+                'taken_at': s.taken_at,
+            }
+            for s in scores
+        ]
+        return Response(result)
+
+
+class QuizLockStatusView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        subject_id = request.query_params.get('subject_id')
+        lecture_number = request.query_params.get('lecture_number', 1)
+        lock = QuizLock.objects.filter(
+            subject_id=subject_id, lecture_number=lecture_number
+        ).first()
+        return Response({'is_locked': lock.is_locked if lock else False})
+
+
+class QuizToggleLockView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request):
+        if not request.user.is_teacher:
+            return Response({'error': 'Only teachers can toggle quiz lock.'}, status=status.HTTP_403_FORBIDDEN)
+
+        subject_id = request.data.get('subject_id')
+        lecture_number = request.data.get('lecture_number', 1)
+        is_locked = request.data.get('is_locked', True)
+
+        try:
+            subject = Subject.objects.get(id=subject_id) if subject_id else None
+            lock, _ = QuizLock.objects.update_or_create(
+                subject_id=subject_id,
+                lecture_number=lecture_number,
+                defaults={'is_locked': is_locked, 'locked_by': request.user}
+            )
+
+            # Notify all enrolled students
+            if subject:
+                try:
+                    students = User.objects.filter(
+                        enrollments__subject=subject, is_teacher=False
+                    ).distinct()
+                    verb = 'started' if is_locked else 'ended'
+                    notif_type = 'quiz' if is_locked else 'general'
+                    Notification.objects.bulk_create([
+                        Notification(
+                            user=u,
+                            title='Quiz Available' if is_locked else 'Quiz Ended',
+                            message=f'The quiz for {subject.name} Lecture {lecture_number} has {verb}.',
+                            type=notif_type,
+                            lecture_number=lecture_number,
+                            subject_name=subject.name,
+                        )
+                        for u in students
+                    ])
+                except Exception as e:
+                    logger.warning(f"Could not send quiz notifications: {e}")
+
+            return Response({
+                'is_locked': lock.is_locked,
+                'lecture_number': lecture_number,
+                'subject_id': subject_id,
+            })
+        except Exception as e:
+            logger.error(f"Error toggling quiz lock: {e}", exc_info=True)
+            return Response({'error': 'Could not toggle quiz lock.'}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+
+# ─────────────────────────────────────────────
+# AI Quiz Generation (called by the AI script)
+# ─────────────────────────────────────────────
+
+class GenerateQuizAPIView(APIView):
+    """
+    POST /api/quizzes/generate/
+
+    Called by the AI script to push generated questions into the database.
+    Flutter then reads them via GET /api/quizzes/?subject_id=...&lecture_number=...
+
+    Expected payload:
+    {
+        "subject_id": 1,          # int (DB id) OR string (subject code)
+        "lecture_number": 1,
+        "questions": [
+            {
+                "question": "...",
+                "options": ["A text", "B text", "C text", "D text"],
+                "answer": "B text"   # must match one of the options exactly
+            },
+            ...
+        ]
+    }
+    """
+    permission_classes = [permissions.AllowAny]
+
+    _LETTER = ['A', 'B', 'C', 'D']
+
+    def post(self, request):
+        raw_subject = request.data.get('subject_id')
+        lecture_number = request.data.get('lecture_number', 1)
+        questions_data = request.data.get('questions', [])
+
+        if not raw_subject:
+            return Response({'error': 'subject_id is required'}, status=status.HTTP_400_BAD_REQUEST)
+        if not questions_data:
+            return Response({'error': 'questions list is required and must not be empty'}, status=status.HTTP_400_BAD_REQUEST)
+
+        # Resolve subject — accept int pk or string code
+        subject = None
+        try:
+            subject = Subject.objects.get(pk=int(raw_subject))
+        except (ValueError, TypeError, Subject.DoesNotExist):
+            subject = Subject.objects.filter(code=str(raw_subject)).first()
+
+        if subject is None:
+            return Response(
+                {'error': f'Subject not found: {raw_subject}'},
+                status=status.HTTP_404_NOT_FOUND
+            )
+
+        # Replace existing questions for this subject + lecture
+        QuizQuestion.objects.filter(subject=subject, lecture_number=lecture_number).delete()
+
+        created_count = 0
+        errors = []
+
+        for i, item in enumerate(questions_data):
+            question_text = item.get('question', '').strip()
+            options = item.get('options', [])
+            answer_text = item.get('answer', '').strip()
+
+            if not question_text or len(options) != 4 or not answer_text:
+                errors.append(f'Question {i + 1}: invalid format (need question, 4 options, answer)')
+                continue
+
+            # Find which option letter matches the answer text
+            correct_letter = None
+            for idx, opt in enumerate(options):
+                if str(opt).strip() == answer_text:
+                    correct_letter = self._LETTER[idx]
+                    break
+
+            if correct_letter is None:
+                errors.append(f'Question {i + 1}: answer "{answer_text}" does not match any option')
+                continue
+
+            QuizQuestion.objects.create(
+                subject=subject,
+                lecture_number=lecture_number,
+                question_text=strip_tags(question_text),
+                option_a=strip_tags(str(options[0])),
+                option_b=strip_tags(str(options[1])),
+                option_c=strip_tags(str(options[2])),
+                option_d=strip_tags(str(options[3])),
+                correct_answer=correct_letter,
+            )
+            created_count += 1
+
+        response_data = {
+            'quiz_id': subject.id,
+            'subject': subject.name,
+            'lecture_number': lecture_number,
+            'questions_created': created_count,
+        }
+        if errors:
+            response_data['errors'] = errors
+
+        http_status = status.HTTP_201_CREATED if created_count > 0 else status.HTTP_400_BAD_REQUEST
+        return Response(response_data, status=http_status)

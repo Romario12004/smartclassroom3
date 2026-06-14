@@ -156,7 +156,7 @@ class StudentPerformance(models.Model):
 class QuizScore(models.Model):
     student = models.ForeignKey(User, on_delete=models.CASCADE, related_name='quiz_scores')
     student_name = models.CharField(max_length=255, blank=True, null=True)
-    subject = models.ForeignKey(Subject, on_delete=models.CASCADE, related_name='quiz_scores')
+    subject = models.ForeignKey(Subject, on_delete=models.CASCADE, related_name='quiz_scores', null=True, blank=True)
     lecture_number = models.IntegerField() # 1, 2, 3, 4, 5
     score = models.FloatField() # e.g. 85.0 (0-100 scale)
     taken_at = models.DateTimeField(auto_now_add=True)
@@ -175,6 +175,49 @@ class QuizScore(models.Model):
 
     def __str__(self):
         return f"{self.student.email} - {self.subject.name} - L{self.lecture_number}: {self.score}"
+
+class QuizQuestion(models.Model):
+    ANSWER_CHOICES = [('A', 'A'), ('B', 'B'), ('C', 'C'), ('D', 'D')]
+
+    subject = models.ForeignKey(
+        'Subject', on_delete=models.CASCADE,
+        related_name='quiz_questions', null=True, blank=True
+    )
+    lecture_number = models.IntegerField(default=1)
+    question_text = models.TextField()
+    option_a = models.CharField(max_length=500)
+    option_b = models.CharField(max_length=500)
+    option_c = models.CharField(max_length=500)
+    option_d = models.CharField(max_length=500)
+    correct_answer = models.CharField(max_length=1, choices=ANSWER_CHOICES)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ['id']
+
+    def __str__(self):
+        return self.question_text[:60]
+
+
+class QuizLock(models.Model):
+    subject = models.ForeignKey(
+        'Subject', on_delete=models.CASCADE,
+        related_name='quiz_locks', null=True, blank=True
+    )
+    lecture_number = models.IntegerField(default=1)
+    is_locked = models.BooleanField(default=False)
+    locked_by = models.ForeignKey(
+        User, on_delete=models.SET_NULL, null=True, blank=True
+    )
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        unique_together = ('subject', 'lecture_number')
+
+    def __str__(self):
+        status = 'Locked' if self.is_locked else 'Unlocked'
+        return f"{self.subject} L{self.lecture_number} [{status}]"
+
 
 class Notification(models.Model):
     NOTIFICATION_TYPES = (

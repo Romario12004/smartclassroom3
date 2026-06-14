@@ -44,6 +44,7 @@ INSTALLED_APPS = [
     'accounts',
     'chatbot',
     'web_apis',
+    'ai_monitoring',
     'drf_yasg',
 ]
 

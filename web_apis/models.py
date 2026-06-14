@@ -49,6 +49,8 @@ class Lecture(models.Model):
     # Live lecture status
     is_active = models.BooleanField(default=False, db_index=True)
     started_at = models.DateTimeField(null=True, blank=True)
+    last_ai_update = models.DateTimeField(null=True, blank=True)
+    ai_update_count = models.IntegerField(default=0)
 
     def __str__(self):
         return f"{self.title} - {self.date}"
@@ -122,6 +124,8 @@ class StudentLectureStatus(models.Model):
         ('attentive', 'Attentive'),
         ('writing', 'Writing'),
         ('distracted', 'Distracted'),
+        ('talking', 'Talking'),
+        ('sleeping', 'Sleeping'),
     ]
 
     student = models.ForeignKey(Student, on_delete=models.CASCADE, related_name='lecture_statuses')
@@ -154,7 +158,7 @@ class StudentQuestion(models.Model):
     lecture = models.ForeignKey(Lecture, on_delete=models.CASCADE, related_name='questions')
     question_text = models.TextField()
     is_anonymous = models.BooleanField(default=True)
-    asked_at = models.TimeField(auto_now_add=True)
+    asked_at = models.DateTimeField(auto_now_add=True)
     is_answered = models.BooleanField(default=False)
     answer = models.TextField(blank=True)
 
@@ -362,3 +366,38 @@ class SensorThreshold(models.Model):
 
     def __str__(self):
         return f"{self.sensor_name.capitalize()} Thresholds"
+
+
+# ==================== DOCTOR PERFORMANCE (AI Charisma Analyzer) ====================
+
+class DoctorPerformanceRecord(models.Model):
+    STATUS_CHOICES = [
+        ('highly_active', 'Highly Active'),
+        ('good_presence', 'Good Presence'),
+        ('low_energy', 'Low Energy'),
+    ]
+
+    lecture = models.ForeignKey(
+        Lecture, on_delete=models.SET_NULL, null=True, blank=True,
+        related_name='doctor_performance_records'
+    )
+    motion_score = models.FloatField(
+        validators=[MinValueValidator(0), MaxValueValidator(100)],
+        help_text="Body language motion score 0-100"
+    )
+    vocal_energy = models.FloatField(
+        validators=[MinValueValidator(0), MaxValueValidator(100)],
+        help_text="Vocal/audio energy score 0-100"
+    )
+    charisma_score = models.FloatField(
+        validators=[MinValueValidator(0), MaxValueValidator(100)],
+        help_text="Combined charisma score 0-100"
+    )
+    status = models.CharField(max_length=20, choices=STATUS_CHOICES, default='low_energy')
+    recorded_at = models.DateTimeField(auto_now_add=True, db_index=True)
+
+    class Meta:
+        ordering = ['-recorded_at']
+
+    def __str__(self):
+        return f"Doctor Performance {self.charisma_score}% at {self.recorded_at}"

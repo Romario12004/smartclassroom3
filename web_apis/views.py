@@ -12,7 +12,8 @@ from .models import (
     StudentLectureStatus, StudentQuestion, ChatbotSlide,
     ChatbotQuestion, ChatbotQuestionInteraction, ChatbotConversation,
     WebStudentPerformance, LectureEvaluationDetail,
-    SensorReading, DistractionEvent, CommandLog, SensorThreshold
+    SensorReading, DistractionEvent, CommandLog, SensorThreshold,
+    DoctorPerformanceRecord
 )
 from .serializers import (
     CourseSerializer, LectureSerializer, StudentSerializer,
@@ -20,7 +21,8 @@ from .serializers import (
     StudentLectureStatusSerializer, StudentQuestionSerializer,
     ChatbotSlideSerializer, ChatbotQuestionSerializer,
     ChatbotConversationSerializer, WebStudentPerformanceSerializer,
-    LectureEvaluationDetailSerializer, SensorReadingSerializer
+    LectureEvaluationDetailSerializer, SensorReadingSerializer,
+    DoctorPerformanceRecordSerializer
 )
 from rest_framework.decorators import api_view
 
@@ -571,9 +573,22 @@ class LectureEvaluationsAPIView(APIView):
     permission_classes = [permissions.AllowAny]
     def get(self, request):
         lectures = Lecture.objects.select_related('course').all().order_by('-date')
-        
+
+        # Build a per-lecture avg charisma lookup in one query
+        from django.db.models import Avg as _Avg
+        charisma_map = {
+            r['lecture_id']: r
+            for r in DoctorPerformanceRecord.objects.values('lecture_id').annotate(
+                avg_charisma=_Avg('charisma_score'),
+                avg_motion=_Avg('motion_score'),
+                avg_vocal=_Avg('vocal_energy'),
+            )
+            if r['lecture_id'] is not None
+        }
+
         result = []
         for lecture in lectures:
+            perf = charisma_map.get(lecture.id, {})
             result.append({
                 'id': lecture.id,
                 'title': lecture.title,
@@ -585,8 +600,12 @@ class LectureEvaluationsAPIView(APIView):
                 # Also include raw float versions for completeness
                 'audio_clarity': lecture.audio_clarity,
                 'body_language': lecture.body_language,
+                # Doctor charisma analyzer averages (null when no data yet)
+                'avg_charisma_score': round(perf['avg_charisma'], 1) if perf.get('avg_charisma') is not None else None,
+                'avg_motion_score': round(perf['avg_motion'], 1) if perf.get('avg_motion') is not None else None,
+                'avg_vocal_energy': round(perf['avg_vocal'], 1) if perf.get('avg_vocal') is not None else None,
             })
-        
+
         return Response(result)
 
 
@@ -898,6 +917,332 @@ class WebLoginAPIView(APIView):
             return Response({'error': 'Invalid credentials'}, status=401)
         except User.DoesNotExist:
             return Response({'error': 'User not found'}, status=404)
+
+
+def _build_image_url(request, image_field):
+    """Return an absolute URL for an ImageField, or None if empty."""
+    if not image_field:
+        return None
+    try:
+        base = request.build_absolute_uri('/')[:-1]
+        return f"{base}{image_field.url}"
+    except Exception:
+        return None
+
+
+class LectureAttendanceAPIView(APIView):
+    """
+    GET /api/web/lecture-attendance/?date=YYYY-MM-DD
+    Merges TWO attendance sources for the given date (default = today):
+      1. AIAttendanceRecord  – face-recognition AI camera
+      2. accounts.Attendance – mobile face-verification (verify_step3)
+    Returns every registered student with is_present=True if found in either source.
+    """
+    permission_classes = [permissions.AllowAny]
+
+    def get(self, request):
+        from ai_monitoring.models import MonitoringSession, AIAttendanceRecord
+        from accounts.models import Attendance as MobileAttendance
+
+        date_param = request.query_params.get('date')
+        if date_param:
+            try:
+                from datetime import date as _date
+                target_date = _date.fromisoformat(date_param)
+            except ValueError:
+                return Response({'error': 'Invalid date format. Use YYYY-MM-DD.'}, status=400)
+        else:
+            target_date = timezone.now().date()
+
+        # Active AI monitoring session (or latest for the day)
+        session = MonitoringSession.objects.filter(is_active=True).first()
+        if not session:
+            session = (
+                MonitoringSession.objects
+                .filter(started_at__date=target_date)
+                .order_by('-started_at')
+                .first()
+            )
+
+        # --- Source 1: AI camera records (matched by student_name string) ---
+        ai_records = AIAttendanceRecord.objects.filter(date=target_date)
+        ai_lookup = {rec.student_name.lower().strip(): rec for rec in ai_records}
+
+        # --- Source 2: Mobile face-verification records (matched by user FK) ---
+        mobile_records = MobileAttendance.objects.filter(
+            timestamp__date=target_date,
+            status='Present'
+        ).select_related('user')
+        mobile_user_ids = {rec.user_id: rec for rec in mobile_records}
+
+        students = (
+            User.objects
+            .filter(is_teacher=False)
+            .order_by('first_name', 'username')
+        )
+
+        students_data = []
+        for user in students:
+            full_name = user.get_full_name().strip()
+            display_name = full_name or user.username
+
+            # Check Source 1 (AI camera) by name variants
+            name_variants = {
+                v.lower()
+                for v in [full_name, user.username, user.first_name]
+                if v and v.strip()
+            }
+            ai_match = next((ai_lookup[v] for v in name_variants if v in ai_lookup), None)
+
+            # Check Source 2 (mobile verification) by user FK
+            mobile_match = mobile_user_ids.get(user.id)
+
+            is_present = ai_match is not None or mobile_match is not None
+            attended_at = None
+            source = None
+            if ai_match:
+                attended_at = ai_match.timestamp
+                source = 'ai_camera'
+            elif mobile_match:
+                attended_at = mobile_match.timestamp
+                source = 'mobile_verification'
+
+            students_data.append({
+                'id': user.id,
+                'student_id': user.student_id,
+                'name': display_name,
+                'profile_image': _build_image_url(request, user.profile_image),
+                'is_present': is_present,
+                'attended_at': attended_at,
+                'source': source,
+            })
+
+        return Response({
+            'date': str(target_date),
+            'session_id': session.id if session else None,
+            'session_active': session.is_active if session else False,
+            'total_students': len(students_data),
+            'present_count': sum(1 for s in students_data if s['is_present']),
+            'students': students_data,
+        })
+
+
+# ==================== ACCOUNTS DATA FOR WEB DASHBOARD ====================
+
+class AccountsStudentsAPIView(APIView):
+    """
+    GET /api/web/accounts/students/
+    All registered students with profile image, verification status,
+    and their latest performance snapshot from accounts.StudentPerformance.
+    """
+    permission_classes = [permissions.AllowAny]
+
+    def get(self, request):
+        from accounts.models import StudentPerformance, Enrollment
+
+        students = (
+            User.objects
+            .filter(is_teacher=False)
+            .prefetch_related('performance')
+            .order_by('first_name', 'username')
+        )
+
+        result = []
+        for user in students:
+            perf = getattr(user, 'performance', None)
+            enrolled_subjects = list(
+                Enrollment.objects
+                .filter(student=user)
+                .values_list('subject__name', flat=True)
+            )
+            result.append({
+                'id': user.id,
+                'student_id': user.student_id,
+                'name': user.get_full_name() or user.username,
+                'email': user.email,
+                'profile_image': _build_image_url(request, user.profile_image),
+                'is_verified': user.is_verified,
+                'verification_date': user.verification_date,
+                'enrolled_subjects': enrolled_subjects,
+                'performance': {
+                    'attendance_percentage': perf.attendance_percentage if perf else 0,
+                    'focus_level_percentage': perf.focus_level_percentage if perf else 0,
+                    'answer_accuracy_percentage': perf.answer_accuracy_percentage if perf else 0,
+                } if perf else None,
+            })
+
+        return Response({
+            'total': len(result),
+            'students': result,
+        })
+
+
+class AccountsMobileAttendanceAPIView(APIView):
+    """
+    GET /api/web/accounts/mobile-attendance/?date=YYYY-MM-DD
+    Students who completed face-verification (verify_step3) on the given date.
+    Default date = today.
+    """
+    permission_classes = [permissions.AllowAny]
+
+    def get(self, request):
+        from accounts.models import Attendance as MobileAttendance, VerificationSession
+
+        date_param = request.query_params.get('date')
+        if date_param:
+            try:
+                from datetime import date as _date
+                target_date = _date.fromisoformat(date_param)
+            except ValueError:
+                return Response({'error': 'Invalid date format. Use YYYY-MM-DD.'}, status=400)
+        else:
+            target_date = timezone.now().date()
+
+        records = (
+            MobileAttendance.objects
+            .filter(timestamp__date=target_date)
+            .select_related('user', 'verification_session')
+            .order_by('-timestamp')
+        )
+
+        result = []
+        for rec in records:
+            session = rec.verification_session
+            result.append({
+                'id': rec.id,
+                'student_id': rec.user.student_id,
+                'name': rec.user.get_full_name() or rec.user.username,
+                'email': rec.user.email,
+                'profile_image': _build_image_url(request, rec.user.profile_image),
+                'status': rec.status,
+                'timestamp': rec.timestamp,
+                'verification_images': {
+                    'front': _build_image_url(request, session.front_image) if session else None,
+                    'right': _build_image_url(request, session.right_image) if session else None,
+                    'left':  _build_image_url(request, session.left_image)  if session else None,
+                },
+            })
+
+        return Response({
+            'date': str(target_date),
+            'count': len(result),
+            'records': result,
+        })
+
+
+class AccountsStudentPerformanceAPIView(APIView):
+    """
+    GET /api/web/accounts/performance/
+    All students with their performance stats: attendance %, focus %, quiz accuracy %.
+    GET /api/web/accounts/performance/?student_id=<user_id> for a single student.
+    """
+    permission_classes = [permissions.AllowAny]
+
+    def get(self, request):
+        from accounts.models import StudentPerformance, QuizScore
+
+        student_id = request.query_params.get('student_id')
+
+        students_qs = User.objects.filter(is_teacher=False)
+        if student_id:
+            students_qs = students_qs.filter(id=student_id)
+
+        result = []
+        for user in students_qs.order_by('first_name', 'username'):
+            perf = StudentPerformance.objects.filter(user=user).first()
+            quiz_scores = list(
+                QuizScore.objects
+                .filter(student=user)
+                .select_related('subject')
+                .values('subject__name', 'lecture_number', 'score', 'taken_at')
+                .order_by('subject__name', 'lecture_number')
+            )
+            result.append({
+                'id': user.id,
+                'student_id': user.student_id,
+                'name': user.get_full_name() or user.username,
+                'profile_image': _build_image_url(request, user.profile_image),
+                'attendance_percentage': perf.attendance_percentage if perf else 0,
+                'focus_level_percentage': perf.focus_level_percentage if perf else 0,
+                'answer_accuracy_percentage': perf.answer_accuracy_percentage if perf else 0,
+                'quiz_scores': quiz_scores,
+            })
+
+        if student_id and result:
+            return Response(result[0])
+        return Response({'total': len(result), 'students': result})
+
+
+class AccountsVerificationSessionsAPIView(APIView):
+    """
+    GET /api/web/accounts/verification-sessions/
+    Recent completed face-verification sessions with captured face images.
+    Useful for reviewing which students registered their faces.
+    """
+    permission_classes = [permissions.AllowAny]
+
+    def get(self, request):
+        from accounts.models import VerificationSession
+
+        sessions = (
+            VerificationSession.objects
+            .filter(is_completed=True)
+            .select_related('user')
+            .order_by('-completed_at')[:100]
+        )
+
+        result = []
+        for s in sessions:
+            result.append({
+                'id': s.id,
+                'student_id': s.user.student_id,
+                'name': s.user.get_full_name() or s.user.username,
+                'email': s.user.email,
+                'profile_image': _build_image_url(request, s.user.profile_image),
+                'completed_at': s.completed_at,
+                'face_images': {
+                    'front': _build_image_url(request, s.front_image),
+                    'right': _build_image_url(request, s.right_image),
+                    'left':  _build_image_url(request, s.left_image),
+                },
+            })
+
+        return Response({'total': len(result), 'sessions': result})
+
+
+class AccountsSubjectsAPIView(APIView):
+    """
+    GET /api/web/accounts/subjects/
+    All subjects (from mobile app) with their enrolled student count and materials.
+    """
+    permission_classes = [permissions.AllowAny]
+
+    def get(self, request):
+        from accounts.models import Subject, Enrollment, Material
+
+        subjects = Subject.objects.prefetch_related(
+            'enrolled_students', 'materials', 'quiz_questions'
+        ).select_related('teacher').order_by('name')
+
+        result = []
+        for subj in subjects:
+            enrolled_count = subj.enrolled_students.count()
+            materials = list(
+                subj.materials.values('id', 'title', 'source_type', 'uploaded_at')
+            )
+            result.append({
+                'id': subj.id,
+                'name': subj.name,
+                'code': subj.code,
+                'description': subj.description,
+                'teacher': subj.teacher.get_full_name() or subj.teacher.username if subj.teacher else None,
+                'enrolled_count': enrolled_count,
+                'materials_count': len(materials),
+                'materials': materials,
+                'quiz_questions_count': subj.quiz_questions.count(),
+            })
+
+        return Response({'total': len(result), 'subjects': result})
 
 
 class ChatbotQuestionsSummaryAPIView(APIView):
@@ -1444,3 +1789,233 @@ class LiveSensorDataAPIView(APIView):
         }
 
         return Response(response_data)
+
+
+# ==================== DOCTOR PERFORMANCE (AI Charisma Analyzer) ====================
+
+_STATUS_MAP = {
+    'Highly Active': 'highly_active',
+    'Good Presence': 'good_presence',
+    'Low Energy': 'low_energy',
+}
+
+
+class DoctorPerformanceAPIView(APIView):
+    """
+    POST /api/web/doctor-performance/
+        Receive a snapshot from the charisma analyzer script.
+        Body: { motion_score, vocal_energy, charisma_score, status, lecture_id? }
+
+    GET /api/web/doctor-performance/
+        Return the 50 most recent records.
+        Query params:
+          ?lecture_id=<id>  – filter by lecture
+          ?latest=1         – return only the single most recent record
+    """
+    permission_classes = [permissions.AllowAny]
+
+    def get(self, request):
+        latest_only = request.query_params.get('latest')
+        lecture_id = request.query_params.get('lecture_id')
+
+        qs = DoctorPerformanceRecord.objects.all()
+        if lecture_id:
+            qs = qs.filter(lecture_id=lecture_id)
+
+        if latest_only:
+            record = qs.first()
+            if not record:
+                return Response({'status': 'no_data', 'message': 'No records yet'})
+            return Response(DoctorPerformanceRecordSerializer(record).data)
+
+        records = qs[:50]
+        return Response(DoctorPerformanceRecordSerializer(records, many=True).data)
+
+    def post(self, request):
+        motion_score = request.data.get('motion_score')
+        vocal_energy = request.data.get('vocal_energy')
+        charisma_score = request.data.get('charisma_score')
+        status_text = request.data.get('status', 'Low Energy')
+        lecture_id = request.data.get('lecture_id')
+
+        if any(v is None for v in [motion_score, vocal_energy, charisma_score]):
+            return Response(
+                {'error': 'motion_score, vocal_energy, and charisma_score are required'},
+                status=400
+            )
+
+        try:
+            motion_score = float(motion_score)
+            vocal_energy = float(vocal_energy)
+            charisma_score = float(charisma_score)
+        except (TypeError, ValueError) as e:
+            return Response({'error': f'Invalid numeric values: {e}'}, status=400)
+
+        status_key = _STATUS_MAP.get(status_text, 'low_energy')
+
+        # Auto-detect active lecture when not provided
+        lecture = None
+        if lecture_id:
+            lecture = Lecture.objects.filter(id=lecture_id).first()
+        else:
+            lecture = Lecture.objects.filter(is_active=True).first()
+
+        record = DoctorPerformanceRecord.objects.create(
+            lecture=lecture,
+            motion_score=motion_score,
+            vocal_energy=vocal_energy,
+            charisma_score=charisma_score,
+            status=status_key,
+        )
+
+        # Roll the lecture's aggregate metrics using the 10 most recent readings
+        if lecture:
+            recent = list(
+                DoctorPerformanceRecord.objects.filter(lecture=lecture).order_by('-recorded_at')[:10]
+            )
+            if recent:
+                lecture.body_language = round(sum(r.motion_score for r in recent) / len(recent), 1)
+                lecture.audio_clarity = round(sum(r.vocal_energy for r in recent) / len(recent), 1)
+                lecture.save(update_fields=['body_language', 'audio_clarity'])
+
+        return Response({
+            'status': 'success',
+            'id': record.id,
+            'charisma_score': record.charisma_score,
+            'status_label': status_text,
+        }, status=201)
+
+
+class DoctorPerformanceSummaryAPIView(APIView):
+    """
+    GET /api/web/doctor-performance/summary/
+        Overall summary of doctor charisma data.
+        Optional ?lecture_id=<id> to scope to a single lecture.
+    """
+    permission_classes = [permissions.AllowAny]
+
+    def get(self, request):
+        lecture_id = request.query_params.get('lecture_id')
+
+        qs = DoctorPerformanceRecord.objects.all()
+        if lecture_id:
+            qs = qs.filter(lecture_id=lecture_id)
+
+        agg = qs.aggregate(
+            avg_charisma=Avg('charisma_score'),
+            avg_motion=Avg('motion_score'),
+            avg_vocal=Avg('vocal_energy'),
+            total_records=Count('id'),
+        )
+
+        latest = qs.first()
+
+        status_distribution = {
+            key: qs.filter(status=key).count()
+            for key, _ in DoctorPerformanceRecord.STATUS_CHOICES
+        }
+
+        return Response({
+            'summary': {
+                'avg_charisma_score': round(agg['avg_charisma'], 1) if agg['avg_charisma'] else 0,
+                'avg_motion_score': round(agg['avg_motion'], 1) if agg['avg_motion'] else 0,
+                'avg_vocal_energy': round(agg['avg_vocal'], 1) if agg['avg_vocal'] else 0,
+                'total_records': agg['total_records'],
+            },
+            'latest': DoctorPerformanceRecordSerializer(latest).data if latest else None,
+            'status_distribution': status_distribution,
+        })
+    
+# views.py - أضف في آخر الملف
+
+from rest_framework.views import APIView
+from rest_framework.response import Response
+from rest_framework import status
+from django.utils import timezone
+from .models import Lecture
+
+class ReceiveAILectureMetricsView(APIView):
+    """
+    API endpoint for AI system to send lecture performance metrics.
+    Updates audio_clarity and body_language for a specific lecture.
+    
+    Expected JSON:
+    {
+        "lecture_id": 1,
+        "audio_clarity": 85,
+        "body_language": 72
+    }
+    """
+    
+    def post(self, request):
+        lecture_id = request.data.get('lecture_id')
+        audio_clarity = request.data.get('audio_clarity')
+        body_language = request.data.get('body_language')
+        
+        # Validation
+        if not lecture_id:
+            return Response(
+                {'error': 'lecture_id is required'},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+        
+        if audio_clarity is None and body_language is None:
+            return Response(
+                {'error': 'At least one of audio_clarity or body_language is required'},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+        
+        try:
+            lecture = Lecture.objects.get(id=lecture_id)
+        except Lecture.DoesNotExist:
+            return Response(
+                {'error': f'Lecture with id {lecture_id} not found'},
+                status=status.HTTP_404_NOT_FOUND
+            )
+        
+        # Update metrics if provided
+        if audio_clarity is not None:
+            # Ensure value is between 0 and 100
+            audio_clarity = max(0, min(100, audio_clarity))
+            lecture.audio_clarity = audio_clarity
+        
+        if body_language is not None:
+            body_language = max(0, min(100, body_language))
+            lecture.body_language = body_language
+        
+        # Update tracking fields
+        lecture.last_ai_update = timezone.now()
+        lecture.ai_update_count += 1
+        lecture.save()
+        
+        return Response({
+            'success': True,
+            'lecture_id': lecture.id,
+            'title': lecture.title,
+            'audio_clarity': lecture.audio_clarity,
+            'body_language': lecture.body_language,
+            'last_ai_update': lecture.last_ai_update,
+            'ai_update_count': lecture.ai_update_count
+        }, status=status.HTTP_200_OK)
+    
+    def get(self, request, lecture_id=None):
+        """
+        Optional: Get metrics for a specific lecture
+        """
+        if lecture_id:
+            try:
+                lecture = Lecture.objects.get(id=lecture_id)
+                return Response({
+                    'id': lecture.id,
+                    'title': lecture.title,
+                    'audio_clarity': lecture.audio_clarity,
+                    'body_language': lecture.body_language,
+                    'last_ai_update': lecture.last_ai_update,
+                    'ai_update_count': lecture.ai_update_count
+                })
+            except Lecture.DoesNotExist:
+                return Response({'error': 'Lecture not found'}, status=404)
+        else:
+            # Get all lectures with metrics
+            lectures = Lecture.objects.all().values('id', 'title', 'audio_clarity', 'body_language', 'last_ai_update', 'ai_update_count')
+            return Response(list(lectures))    

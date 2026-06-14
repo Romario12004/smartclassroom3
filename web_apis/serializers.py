@@ -5,7 +5,7 @@ from .models import (
     StudentLectureStatus, StudentQuestion, ChatbotSlide,
     ChatbotQuestion, ChatbotQuestionInteraction, ChatbotConversation,
     WebStudentPerformance, LectureEvaluationDetail,
-    SensorReading, DistractionEvent, CommandLog
+    SensorReading, DistractionEvent, CommandLog, DoctorPerformanceRecord
 )
 
 User = get_user_model()
@@ -138,9 +138,7 @@ class StudentQuestionSerializer(serializers.ModelSerializer):
     def get_formatted_time(self, obj):
         """Returns a clean HH:MM time string (e.g. '23:01') safe for display."""
         if obj.asked_at:
-            time_str = str(obj.asked_at)
-            # TimeField returns 'HH:MM:SS.ffffff' — take first 5 chars = HH:MM
-            return time_str[:5]
+            return obj.asked_at.strftime('%H:%M')
         return 'N/A'
 
 
@@ -260,9 +258,15 @@ class WeeklyAttentionSerializer(serializers.Serializer):
 # ==================== SENSOR DATA SERIALIZERS ====================
 
 class SensorReadingSerializer(serializers.ModelSerializer):
+    flame_detected = serializers.SerializerMethodField()
+
     class Meta:
         model = SensorReading
-        fields = ['id', 'temperature', 'light', 'sound', 'flame', 'created_at']
+        fields = ['id', 'temperature', 'light', 'sound', 'flame', 'flame_detected', 'created_at']
+
+    def get_flame_detected(self, obj):
+        # ESP32 LDR analog: low value means flame near sensor (threshold 1000)
+        return obj.flame < 1000
 
 class DistractionEventSerializer(serializers.ModelSerializer):
     class Meta:
@@ -273,3 +277,18 @@ class CommandLogSerializer(serializers.ModelSerializer):
     class Meta:
         model = CommandLog
         fields = ['id', 'command', 'sent_at', 'executed']
+
+
+# ==================== DOCTOR PERFORMANCE ====================
+
+class DoctorPerformanceRecordSerializer(serializers.ModelSerializer):
+    lecture_title = serializers.ReadOnlyField(source='lecture.title')
+    status_display = serializers.ReadOnlyField(source='get_status_display')
+
+    class Meta:
+        model = DoctorPerformanceRecord
+        fields = [
+            'id', 'lecture', 'lecture_title',
+            'motion_score', 'vocal_energy', 'charisma_score',
+            'status', 'status_display', 'recorded_at',
+        ]
